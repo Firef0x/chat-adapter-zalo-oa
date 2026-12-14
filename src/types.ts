@@ -1,5 +1,7 @@
 import type { Logger } from "chat";
 
+import type { AccessTokenProvider } from "./lib/api-client.js";
+
 // ---------------------------------------------------------------------------
 // Thread IDs
 // ---------------------------------------------------------------------------
@@ -63,12 +65,24 @@ export interface ZaloOaAdapterConfig {
   oaSecretKey: string;
   /** The Official Account this adapter acts for. */
   oaId: string;
-  accessToken: string;
+  /** Required unless {@link tokenProvider} is given. */
+  accessToken?: string;
   /**
    * Single-use: Zalo invalidates it on every refresh and issues a new one, so
-   * the host must persist what {@link onTokenRefresh} hands back.
+   * the host must persist what {@link onTokenRefresh} hands back. Required
+   * unless {@link tokenProvider} is given.
    */
-  refreshToken: string;
+  refreshToken?: string;
+  /**
+   * Supply access tokens yourself instead of letting the adapter refresh.
+   *
+   * For a host that runs several processes against one OA: the refresh token
+   * is single-use, so two processes refreshing on their own would each
+   * invalidate the other's. With a provider the adapter never calls Zalo's
+   * token endpoint, and `accessToken`, `refreshToken`, the two expiry
+   * options and `onTokenRefresh` are ignored.
+   */
+  tokenProvider?: AccessTokenProvider;
   /** Epoch milliseconds. Unknown is treated as expired, forcing one refresh. */
   accessTokenExpiresAt?: number;
   /** Epoch milliseconds. Defaults to never, since the refresh call will say. */
@@ -79,6 +93,11 @@ export interface ZaloOaAdapterConfig {
    * Persist the tokens here. The old refresh token stops working the moment
    * this is called, so a host that drops these loses the connection on its
    * next restart.
+   *
+   * **Throwing blocks the adapter.** Until this returns without throwing,
+   * every API call fails with a `NetworkError` and retries the save first,
+   * without asking Zalo for another rotation. Carrying on with tokens held
+   * only in memory would work until the next restart and then fail for good.
    */
   onTokenRefresh?: (tokens: ZaloOaTokens) => void | Promise<void>;
   /**
@@ -112,9 +131,20 @@ export interface ZaloOaAdapterConfig {
   signatureToleranceSeconds?: number;
   /**
    * Largest attachment `fetchData()` will buffer, in bytes. Defaults to
-   * 50 MiB. Zalo users can send files of up to a gigabyte.
+   * 50 MiB. Zalo users can send files of up to a gigabyte. Must be a positive
+   * whole number; anything else falls back to the default.
    */
   maxDownloadBytes?: number;
+  /**
+   * Domains `fetchData()` may download from, subdomains included. Defaults
+   * to Zalo's media hosts: `zalo.me`, `zaloapp.com`, `zadn.vn` and `zdn.vn`.
+   *
+   * An attachment URL comes from a webhook or from what the host persisted,
+   * so an unrestricted download would fetch whatever it named, internal
+   * addresses included. Replace the list if Zalo serves media from a host it
+   * does not cover; the replacement is used as given, not added to.
+   */
+  allowedDownloadHosts?: string[];
   /**
    * Host of the ZBS template management API. Defaults to
    * `https://business.openapi.zalo.me`.

@@ -20,8 +20,10 @@ import type {
 import { ConsoleLogger, Message, NotImplementedError } from "chat";
 import crypto from "node:crypto";
 
+import type { AccessTokenProvider } from "./lib/api-client.js";
 import { ZaloOaApiClient } from "./lib/api-client.js";
 import { BoundedSet } from "./lib/bounded-set.js";
+import { DEFAULT_DOWNLOAD_HOSTS, downloadAttachment } from "./lib/download.js";
 import { ZaloOaFormatConverter } from "./lib/format-converter.js";
 import { ZaloOaGroups } from "./lib/groups.js";
 import { lookup } from "./lib/lookup.js";
@@ -88,14 +90,10 @@ const HISTORY_PAGE_SIZE = 10;
  */
 const GROUP_HISTORY_PAGE_SIZE = 5;
 
-const REQUIRED_CREDENTIALS = [
-  "appId",
-  "appSecret",
-  "oaSecretKey",
-  "oaId",
-  "accessToken",
-  "refreshToken",
-] as const;
+const REQUIRED_CREDENTIALS = ["appId", "appSecret", "oaSecretKey", "oaId"] as const;
+
+/** Also required, unless the host supplies its own `tokenProvider`. */
+const TOKEN_CREDENTIALS = ["accessToken", "refreshToken"] as const;
 
 /**
  * The earliest epoch-millisecond value accepted as a real message time
@@ -199,11 +197,12 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
   private logger: Logger;
 
   private readonly config: ZaloOaAdapterConfig;
-  private readonly tokens: ZaloOaTokenManager;
+  private readonly tokens: AccessTokenProvider;
   private readonly api: ZaloOaApiClient;
   private readonly converter = new ZaloOaFormatConverter();
   private readonly fetchImpl: typeof fetch;
   private readonly maxDownloadBytes: number;
+  private readonly allowedDownloadHosts: readonly string[];
 
   /** Management of the OA's group chats: creation, members, packages. */
   readonly groups: ZaloOaGroups;
@@ -221,7 +220,10 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
     // The factory validates too, but the class is exported directly. An empty
     // oaSecretKey is the dangerous case: the digest would be computed over a
     // key anyone could guess, and every forged webhook would verify.
-    for (const key of REQUIRED_CREDENTIALS) {
+    const required = config.tokenProvider
+      ? REQUIRED_CREDENTIALS
+      : [...REQUIRED_CREDENTIALS, ...TOKEN_CREDENTIALS];
+    for (const key of required) {
       if (!config[key]) {
         throw new ValidationError(ADAPTER_NAME, `Zalo OA ${key} is required.`);
       }
@@ -234,25 +236,39 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
     this.botUserId = config.oaId;
     this.logger = config.logger ?? new ConsoleLogger();
     this.fetchImpl = config.fetchImpl ?? fetch;
+    // A safe integer, not merely positive: `Infinity` would switch the cap
+    // off, and a fraction is not a byte count.
     this.maxDownloadBytes =
-      config.maxDownloadBytes !== undefined && config.maxDownloadBytes > 0
+      config.maxDownloadBytes !== undefined &&
+      Number.isSafeInteger(config.maxDownloadBytes) &&
+      config.maxDownloadBytes > 0
         ? config.maxDownloadBytes
         : DEFAULT_MAX_DOWNLOAD_BYTES;
+    // Copied, so a list the caller mutates later cannot widen what is fetched.
+    this.allowedDownloadHosts = Array.isArray(config.allowedDownloadHosts)
+      ? [...config.allowedDownloadHosts]
+      : DEFAULT_DOWNLOAD_HOSTS;
 
-    this.tokens = new ZaloOaTokenManager({
-      appId: config.appId,
-      appSecret: config.appSecret,
-      accessToken: config.accessToken,
-      refreshToken: config.refreshToken,
-      accessTokenExpiresAt: config.accessTokenExpiresAt,
-      refreshTokenExpiresAt: config.refreshTokenExpiresAt,
-      onTokenRefresh: config.onTokenRefresh,
-      oauthBaseUrl: config.oauthBaseUrl,
-      fetchImpl: config.fetchImpl,
-      // A getter, not the value: `initialize()` replaces this.logger with the
-      // host's, and the token manager must follow that swap.
-      logger: () => this.logger,
-    });
+    // A host that shares one OA between several processes has to rotate the
+    // single-use refresh token in one place; it supplies that place here and
+    // this adapter never spends the token itself.
+    this.tokens =
+      config.tokenProvider ??
+      new ZaloOaTokenManager({
+        appId: config.appId,
+        appSecret: config.appSecret,
+        // Checked above whenever no provider was given.
+        accessToken: config.accessToken as string,
+        refreshToken: config.refreshToken as string,
+        accessTokenExpiresAt: config.accessTokenExpiresAt,
+        refreshTokenExpiresAt: config.refreshTokenExpiresAt,
+        onTokenRefresh: config.onTokenRefresh,
+        oauthBaseUrl: config.oauthBaseUrl,
+        fetchImpl: config.fetchImpl,
+        // A getter, not the value: `initialize()` replaces this.logger with the
+        // host's, and the token manager must follow that swap.
+        logger: () => this.logger,
+      });
 
     this.api = new ZaloOaApiClient({
       tokens: this.tokens,
@@ -326,7 +342,7 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
         return this.groupThreadId(target.id);
       case "anonymous":
         return this.anonymousThreadId(target.id, target.conversationId ?? "");
-      default:
+      case "user":
         return this.userThreadId(target.id);
     }
   }
@@ -428,6 +444,18 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
       }
       this.logger.warn("Rejected Zalo OA webhook", { reason: verification.reason });
       return new Response("Invalid signature", { status: 401 });
+    }
+
+    // The digest already covers the configured app ID, so a body naming
+    // another app is one whose contents disagree with its own signature.
+    // Checked only when present: refusing every event that omits the field
+    // would take the webhook down over a detail the signature already proves.
+    const bodyAppId = idOf((event as { app_id?: unknown }).app_id);
+    if (bodyAppId && bodyAppId !== this.config.appId) {
+      this.logger.warn("Rejected a Zalo OA webhook naming a different app", {
+        event: event.event_name,
+      });
+      return new Response("Invalid application", { status: 401 });
     }
 
     try {
@@ -603,7 +631,9 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
       return;
     }
 
-    this.chat.processReaction(
+    // Not awaited, like a message. The SDK may return a promise here, and it
+    // attaches its own error handling.
+    void this.chat.processReaction(
       {
         // Optional in the SDK's type but required at runtime: without it the
         // event is dropped before any handler runs.
@@ -902,49 +932,19 @@ export class ZaloOaAdapter implements Adapter<ZaloOaThreadId, ZaloOaRawMessage> 
     return { ...attachment, fetchData: () => this.download(url) };
   }
 
-  private async download(url: string): Promise<Buffer> {
-    // A persisted attachment's URL is whatever the host stored. Only a web
-    // URL can be a Zalo CDN link; anything else would make fetch read a
-    // local file or a data: payload on the host's behalf.
-    if (!/^https?:\/\//i.test(url)) {
-      throw new ValidationError(ADAPTER_NAME, `Refusing to download a non-HTTP URL: ${url}`);
-    }
-
-    let response: Response;
-    try {
-      response = await this.fetchImpl(url);
-    } catch (error) {
-      throw new NetworkError(
-        ADAPTER_NAME,
-        "Downloading a Zalo attachment failed",
-        error instanceof Error ? error : undefined,
-      );
-    }
-    if (!response.ok) {
-      throw new NetworkError(
-        ADAPTER_NAME,
-        `Downloading a Zalo attachment failed with HTTP ${response.status}`,
-      );
-    }
-
-    // Users can send files of up to a gigabyte, and this buffers the whole
-    // body. Refused up front when the size is declared, and checked again
-    // after reading for a server that does not declare it.
-    const declared = Number(response.headers?.get("content-length"));
-    if (Number.isFinite(declared) && declared > this.maxDownloadBytes) {
-      throw this.tooLarge(declared);
-    }
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > this.maxDownloadBytes) {
-      throw this.tooLarge(bytes.length);
-    }
-    return bytes;
-  }
-
-  private tooLarge(size: number): ValidationError {
-    return new ValidationError(
-      ADAPTER_NAME,
-      `The Zalo attachment is ${size} bytes; the limit is ${this.maxDownloadBytes}. Raise maxDownloadBytes to accept it.`,
+  /**
+   * Download an attachment's bytes.
+   *
+   * A persisted attachment's URL is whatever the host stored, so it is held
+   * to Zalo's media hosts, and users can send files of up to a gigabyte, so
+   * the read stops at `maxDownloadBytes`. See `lib/download.ts`.
+   */
+  private download(url: string): Promise<Buffer> {
+    return downloadAttachment(
+      url,
+      this.fetchImpl,
+      this.maxDownloadBytes,
+      this.allowedDownloadHosts,
     );
   }
 

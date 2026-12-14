@@ -69,7 +69,15 @@ function childToPlainText(child: CardChild): string | null {
     case "chart":
       return "[chart]";
 
+    case "text_input":
+      // Zalo has no input field to draw, and the label alone would read as a
+      // statement rather than a question.
+      return null;
+
     default:
+      // Kept beside the explicit cases: the `chat` peer range spans versions
+      // whose card types differ, and a child added later must render as
+      // nothing rather than as `undefined`.
       return null;
   }
 }

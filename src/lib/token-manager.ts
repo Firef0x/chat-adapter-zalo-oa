@@ -57,6 +57,15 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
   /** Shared by every caller that arrives while a refresh is in flight. */
   private inflight: Promise<string> | null = null;
 
+  /**
+   * A rotated pair the host has not yet confirmed saving.
+   *
+   * The refresh token is single-use, so until the host holds the new one a
+   * restart loses the connection for good. While this is set no token is
+   * handed out: each request retries the save instead.
+   */
+  private persistencePending = false;
+
   private readonly options: TokenManagerOptions;
   private readonly now: () => number;
 
@@ -90,6 +99,9 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
   }
 
   async getAccessToken(): Promise<string> {
+    if (this.persistencePending) {
+      return this.refreshAccessToken();
+    }
     if (this.now() < this.accessTokenExpiresAt - REFRESH_SKEW_MS) {
       return this.accessToken;
     }
@@ -111,6 +123,12 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
   }
 
   private async performRefresh(): Promise<string> {
+    // The rotation already happened; only the save is outstanding. Asking
+    // Zalo again would spend the new refresh token for nothing.
+    if (this.persistencePending) {
+      await this.notifyHost();
+      return this.accessToken;
+    }
     if (this.now() >= this.refreshTokenExpiresAt) {
       throw new AuthenticationError(
         ADAPTER_NAME,
@@ -125,6 +143,8 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
     try {
       response = await fetchImpl(url, {
         method: "POST",
+        // The app secret and refresh token must not follow a redirect.
+        redirect: "error",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
           secret_key: this.options.appSecret,
@@ -152,6 +172,18 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
         `Non-JSON response from the Zalo OA token refresh (HTTP ${response.status})`,
         error instanceof Error ? error : undefined,
       );
+    }
+
+    // Zalo reports its own refusals as HTTP 200, so any other status came
+    // from something in between. Its body is not a grant, whatever it holds.
+    if (response.status < 200 || response.status >= 300) {
+      const detail = `The Zalo OA token refresh failed with HTTP ${response.status}`;
+      // A gateway fault or throttling can be retried with the same refresh
+      // token; any other client error will fail the same way again.
+      if (response.status >= 500 || response.status === 408 || response.status === 429) {
+        throw new NetworkError(ADAPTER_NAME, detail);
+      }
+      throw new AuthenticationError(ADAPTER_NAME, detail);
     }
 
     this.applyTokenResponse(data, response.status);
@@ -197,6 +229,7 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
     this.refreshToken = data.refresh_token;
     this.accessTokenExpiresAt = now + expiresInSeconds * 1000;
     this.refreshTokenExpiresAt = now + REFRESH_TOKEN_LIFETIME_MS;
+    this.persistencePending = Boolean(this.options.onTokenRefresh);
   }
 
   private async notifyHost(): Promise<void> {
@@ -206,13 +239,21 @@ export class ZaloOaTokenManager implements AccessTokenProvider {
 
     try {
       await this.options.onTokenRefresh(this.getTokens());
+      this.persistencePending = false;
     } catch (error) {
-      // The rotation already happened at Zalo, so failing the caller would
-      // not undo it — and the new token works in memory. Log loudly: until
-      // persistence succeeds, a restart loses the connection for good.
+      // The rotation already happened at Zalo and cannot be undone, and the
+      // old refresh token is spent. Carrying on with the new pair held only
+      // in memory would work until the next restart and then lose the
+      // connection for good, so requests fail until the save succeeds. Each
+      // one retries it, without asking Zalo for another rotation.
       this.logger.error(
-        "Failed to persist refreshed Zalo OA tokens. The connection will break on restart unless they are saved.",
+        "Failed to persist refreshed Zalo OA tokens; requests are blocked until onTokenRefresh succeeds.",
         { error },
+      );
+      throw new NetworkError(
+        ADAPTER_NAME,
+        "Failed to persist refreshed Zalo OA tokens",
+        error instanceof Error ? error : undefined,
       );
     }
   }

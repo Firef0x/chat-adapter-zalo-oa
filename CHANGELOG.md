@@ -31,7 +31,17 @@ First release.
 - Webhook verification against the configured app ID, with a two-hour window
   sized to Zalo's retry schedule and deduplication of redeliveries.
 - Automatic access-token refresh with single-flight rotation of the single-use
-  refresh token, reported to the host through `onTokenRefresh`.
+  refresh token, reported to the host through `onTokenRefresh`. API calls are
+  held back until the host has saved a rotated pair.
+- `tokenProvider`, for a host that rotates tokens in one place for several
+  processes.
+- Each conversation is its own Chat SDK channel, so per-channel state is not
+  shared between the OA's users.
+- Attachment downloads restricted to Zalo's media hosts over HTTPS, without
+  redirects, read as a stream up to `maxDownloadBytes`; `allowedDownloadHosts`
+  overrides the host list.
+- API and token requests refuse redirects, which would carry credentials
+  along.
 - Optional `appsecret_proof` header for apps that require it.
 - Zalo error codes mapped onto Chat SDK's error types by retryability.
 

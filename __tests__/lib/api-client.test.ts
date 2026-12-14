@@ -75,6 +75,15 @@ describe("computeAppSecretProof", () => {
 });
 
 describe("ZaloOaApiClient", () => {
+  it("refuses to follow a redirect, which would carry the access token along", async () => {
+    const fetchImpl = vi.fn(async () => envelope(0));
+    await client(fetchImpl).request({ method: "GET", path: "v2.0/oa/getoa" });
+    await client(fetchImpl).request({ method: "POST", path: "v3.0/oa/message/cs", body: {} });
+    for (const call of fetchImpl.mock.calls) {
+      expect((call as unknown as [string, RequestInit])[1].redirect).toBe("error");
+    }
+  });
+
   it("refuses to enable the proof without the secret it is made from", () => {
     expect(() => client(vi.fn(), tokens(), { appSecretProof: true })).toThrow(ValidationError);
   });

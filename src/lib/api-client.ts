@@ -277,6 +277,9 @@ export class ZaloOaApiClient {
     try {
       response = await this.fetchImpl(this.buildUrl(req.path, req.query, req.baseUrl), {
         method: req.method,
+        // The access token travels in a header, and a followed redirect
+        // would carry it to wherever the response pointed.
+        redirect: "error",
         headers,
         body,
       });

@@ -171,24 +171,81 @@ describe("ZaloOaTokenManager", () => {
     await expect(manager(html).refreshAccessToken()).rejects.toThrow(/HTTP 502/);
   });
 
-  it("keeps serving when persisting the new tokens fails, and logs it at the current logger", async () => {
+  it("blocks until the new tokens are persisted, and logs the failure at the current logger", async () => {
     const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
     let current = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
     const fetchImpl = vi.fn(async () => tokenResponse(GRANT));
+    const cause = new Error("db down");
     const tokens = manager(fetchImpl, {
       onTokenRefresh: async () => {
-        throw new Error("db down");
+        throw cause;
       },
       logger: () => current as never,
     });
     // Swapped after construction, as the adapter does in initialize().
     current = logger;
 
-    await expect(tokens.refreshAccessToken()).resolves.toBe("acc_2");
+    // Serving from memory would work until the next restart, then lose the
+    // connection for good: the old refresh token is already spent.
+    const error = await tokens.refreshAccessToken().catch((e) => e);
+    expect(error).toBeInstanceOf(NetworkError);
+    expect((error as NetworkError).originalError).toBe(cause);
     expect(logger.error).toHaveBeenCalledWith(
       expect.stringContaining("Failed to persist refreshed Zalo OA tokens"),
-      expect.objectContaining({ error: expect.any(Error) }),
+      expect.objectContaining({ error: cause }),
     );
+  });
+
+  it("retries the save on later calls without spending the new refresh token", async () => {
+    const fetchImpl = vi.fn(async () => tokenResponse(GRANT));
+    let failures = 2;
+    const onTokenRefresh = vi.fn(async () => {
+      if (failures-- > 0) {
+        throw new Error("db down");
+      }
+    });
+    const tokens = manager(fetchImpl, {
+      accessTokenExpiresAt: 0,
+      onTokenRefresh,
+      logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } as never,
+    });
+
+    await expect(tokens.getAccessToken()).rejects.toBeInstanceOf(NetworkError);
+    // The new token is fresh, yet still withheld: the save is outstanding.
+    await expect(tokens.getAccessToken()).rejects.toBeInstanceOf(NetworkError);
+    await expect(tokens.getAccessToken()).resolves.toBe("acc_2");
+    await expect(tokens.getAccessToken()).resolves.toBe("acc_2");
+
+    // One rotation at Zalo, three attempts to save its result.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(onTokenRefresh).toHaveBeenCalledTimes(3);
+    expect(onTokenRefresh).toHaveBeenLastCalledWith(
+      expect.objectContaining({ accessToken: "acc_2", refreshToken: "ref_2" }),
+    );
+  });
+
+  it("refuses to follow a redirect with the app secret and refresh token", async () => {
+    const fetchImpl = vi.fn(async () => tokenResponse(GRANT));
+    await manager(fetchImpl).refreshAccessToken();
+    expect((fetchImpl.mock.calls[0] as unknown as [string, RequestInit])[1].redirect).toBe("error");
+  });
+
+  it.each([
+    [500, NetworkError],
+    [503, NetworkError],
+    [429, NetworkError],
+    [408, NetworkError],
+    [400, AuthenticationError],
+    [403, AuthenticationError],
+  ])("does not adopt a grant from an HTTP %i response", async (status, kind) => {
+    // Zalo reports its own refusals as HTTP 200, so this body came from
+    // something in between, however complete it looks.
+    const fetchImpl = vi.fn(async () => tokenResponse(GRANT, status));
+    const tokens = manager(fetchImpl);
+    const error = await tokens.refreshAccessToken().catch((e) => e);
+    expect(error).toBeInstanceOf(kind);
+    expect(String(error.message)).toContain(`HTTP ${status}`);
+    expect(tokens.getTokens().accessToken).toBe("acc_1");
   });
 
   it("honours a custom OAuth host", async () => {

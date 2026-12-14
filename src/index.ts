@@ -10,6 +10,11 @@ export {
   type ZaloOaRequest,
 } from "./lib/api-client.js";
 export { cardToPlainText } from "./lib/card-to-text.js";
+export {
+  DEFAULT_DOWNLOAD_HOSTS,
+  downloadAttachment,
+  validateAttachmentUrl,
+} from "./lib/download.js";
 export { ZaloOaFormatConverter } from "./lib/format-converter.js";
 export {
   type CreateGroupOptions,

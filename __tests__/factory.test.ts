@@ -55,6 +55,19 @@ describe("createZaloOaAdapter", () => {
     expect(() => createZaloOaAdapter(config)).toThrow(new RegExp(`${key} is required`));
   });
 
+  it("needs no tokens of its own when the host supplies a token provider", () => {
+    for (const envKey of Object.keys(ENV)) {
+      vi.stubEnv(envKey, "");
+    }
+    const tokenProvider = { getAccessToken: vi.fn(), refreshAccessToken: vi.fn() };
+    const { accessToken: _a, refreshToken: _r, ...rest } = CONFIG;
+    expect(createZaloOaAdapter({ ...rest, tokenProvider }).botUserId).toBe("42");
+    // Everything else is still required.
+    expect(() => createZaloOaAdapter({ ...rest, oaSecretKey: "", tokenProvider })).toThrow(
+      /oaSecretKey is required/,
+    );
+  });
+
   it("exports zaloOa as a shorthand", () => {
     expect(zaloOa).toBe(createZaloOaAdapter);
   });
@@ -63,5 +76,15 @@ describe("createZaloOaAdapter", () => {
 describe("ZaloOaAdapter constructor", () => {
   it.each(Object.keys(CONFIG))("refuses an empty %s when built directly", (key) => {
     expect(() => new ZaloOaAdapter({ ...CONFIG, [key]: "" })).toThrow(ValidationError);
+  });
+
+  it("accepts a token provider in place of the two tokens, and nothing else", () => {
+    const tokenProvider = { getAccessToken: vi.fn(), refreshAccessToken: vi.fn() };
+    expect(
+      () => new ZaloOaAdapter({ ...CONFIG, accessToken: "", refreshToken: "", tokenProvider }),
+    ).not.toThrow();
+    expect(() => new ZaloOaAdapter({ ...CONFIG, appSecret: "", tokenProvider })).toThrow(
+      /appSecret is required/,
+    );
   });
 });

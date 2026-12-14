@@ -27,6 +27,10 @@ export function createZaloOaAdapter(
 
   for (const [key, envVar] of Object.entries(ENV_VARS) as Array<[keyof typeof ENV_VARS, string]>) {
     const value = config?.[key] ?? process.env[envVar];
+    // A host supplying its own tokens has none to give here.
+    if (!value && config?.tokenProvider && (key === "accessToken" || key === "refreshToken")) {
+      continue;
+    }
     if (!value) {
       throw new ValidationError(
         ADAPTER_NAME,

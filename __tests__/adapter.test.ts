@@ -145,12 +145,16 @@ function lastCall(fetchImpl: ReturnType<typeof vi.fn>) {
 
 describe("ZaloOaAdapter", () => {
   describe("identity", () => {
-    it("uses the OA as the bot and the channel", () => {
+    it("uses the OA as the bot, and each conversation as its own channel", () => {
       const { adapter } = build();
       expect(adapter.name).toBe("zalo-oa");
       expect(adapter.userName).toBe("zalo-oa-bot");
       expect(adapter.botUserId).toBe(OA_ID);
-      expect(adapter.channelIdFromThreadId(THREAD_ID)).toBe(`zalo-oa:${OA_ID}`);
+      expect(adapter.channelIdFromThreadId(THREAD_ID)).toBe(THREAD_ID);
+      // Two users of one OA must not land in one channel.
+      expect(adapter.channelIdFromThreadId(`zalo-oa:${OA_ID}:user:999`)).not.toBe(
+        adapter.channelIdFromThreadId(THREAD_ID),
+      );
     });
 
     it("treats user threads as DMs and group threads as not", () => {
@@ -175,7 +179,7 @@ describe("ZaloOaAdapter", () => {
       const { adapter, fetchImpl } = build();
       await expect(adapter.fetchThread(THREAD_ID)).resolves.toEqual({
         id: THREAD_ID,
-        channelId: `zalo-oa:${OA_ID}`,
+        channelId: THREAD_ID,
         isDM: true,
         metadata: {},
       });
@@ -250,6 +254,24 @@ describe("ZaloOaAdapter", () => {
       },
     );
 
+    it("rejects a correctly signed body that names a different app", async () => {
+      // The digest covers the configured app ID, so this body disagrees with
+      // its own signature about which app it is for.
+      const { adapter, processed } = await initialized();
+      const response = await adapter.handleWebhook(webhookRequest(userEvent({ app_id: "999" })));
+      expect(response.status).toBe(401);
+      expect(processed).toHaveLength(0);
+    });
+
+    it("accepts a signed body that omits the app ID, which the signature already proves", async () => {
+      const { adapter, processed } = await initialized();
+      const response = await adapter.handleWebhook(
+        webhookRequest({ ...userEvent(), app_id: undefined }),
+      );
+      expect(response.status).toBe(200);
+      expect(processed).toHaveLength(1);
+    });
+
     it("answers a non-JSON body with 400", async () => {
       const { adapter } = await initialized();
       const response = await adapter.handleWebhook(webhookRequest({}, { rawBody: "not json" }));
@@ -323,11 +345,9 @@ describe("ZaloOaAdapter", () => {
 
     it("exposes an image as a downloadable attachment", async () => {
       const bytes = Buffer.from([1, 2, 3]);
-      const fetchImpl = vi.fn(
-        async () =>
-          ({ ok: true, status: 200, arrayBuffer: async () => bytes }) as unknown as Response,
-      );
+      const fetchImpl = vi.fn(async () => new Response(bytes));
       const { adapter, processed } = await initialized(fetchImpl);
+      // Plain HTTP, as Zalo's own payload examples show it.
       const url = "http://f6.photo.talk.zdn.vn/9c2db3ccc0a223fc7ab3.jpg";
       await adapter.handleWebhook(
         webhookRequest(
@@ -346,7 +366,10 @@ describe("ZaloOaAdapter", () => {
       expect(message.attachments).toHaveLength(1);
       expect(message.attachments[0]).toMatchObject({ type: "image", url });
       await expect(message.attachments[0]?.fetchData?.()).resolves.toEqual(bytes);
-      expect(fetchImpl).toHaveBeenCalledWith(url);
+      // Fetched over HTTPS, and never through a redirect.
+      expect(fetchImpl).toHaveBeenCalledWith(url.replace("http:", "https:"), {
+        redirect: "error",
+      });
     });
 
     it.each([
@@ -926,6 +949,9 @@ describe("ZaloOaAdapter", () => {
     it("refuses another OA's channel without a request", async () => {
       const fetchImpl = vi.fn();
       const { adapter } = build(fetchImpl);
+      await expect(adapter.fetchChannelInfo(`zalo-oa:111:user:${USER_ID}`)).rejects.toBeInstanceOf(
+        ValidationError,
+      );
       await expect(adapter.fetchChannelInfo("zalo-oa:111")).rejects.toBeInstanceOf(ValidationError);
       expect(fetchImpl).not.toHaveBeenCalled();
     });
@@ -959,25 +985,58 @@ describe("ZaloOaAdapter", () => {
   describe("attachments", () => {
     it("restores fetchData on a serialized attachment", async () => {
       const bytes = Buffer.from([9]);
-      const fetchImpl = vi.fn(
-        async () =>
-          ({ ok: true, status: 200, arrayBuffer: async () => bytes }) as unknown as Response,
-      );
+      const fetchImpl = vi.fn(async () => new Response(bytes));
       const { adapter } = build(fetchImpl);
-      const restored = adapter.rehydrateAttachment({ type: "image", url: "https://x/a.jpg" });
+      const restored = adapter.rehydrateAttachment({
+        type: "image",
+        url: "https://f6.photo.talk.zdn.vn/a.jpg",
+      });
       await expect(restored.fetchData?.()).resolves.toEqual(bytes);
     });
 
-    it.each(["file:///etc/passwd", "data:text/plain,hi", "ftp://x/y", "javascript:alert(1)"])(
-      "refuses to download %s without fetching",
-      async (url) => {
-        const fetchImpl = vi.fn();
-        const { adapter } = build(fetchImpl);
-        const restored = adapter.rehydrateAttachment({ type: "file", url });
-        await expect(restored.fetchData?.()).rejects.toBeInstanceOf(ValidationError);
-        expect(fetchImpl).not.toHaveBeenCalled();
-      },
-    );
+    it("downloads from a host the adapter was told to allow, and only from those", async () => {
+      const fetchImpl = vi.fn(async () => new Response(Buffer.from([1])));
+      const adapter = new ZaloOaAdapter({
+        appId: APP_ID,
+        appSecret: "s",
+        oaSecretKey: OA_SECRET,
+        oaId: OA_ID,
+        accessToken: "a",
+        refreshToken: "r",
+        allowedDownloadHosts: ["media.example.net"],
+        fetchImpl: fetchImpl as never,
+      });
+      const ours = adapter.rehydrateAttachment({
+        type: "image",
+        url: "https://media.example.net/a",
+      });
+      await expect(ours.fetchData?.()).resolves.toHaveLength(1);
+
+      const zalo = adapter.rehydrateAttachment({
+        type: "image",
+        url: "https://f6.photo.talk.zdn.vn/a.jpg",
+      });
+      await expect(zalo.fetchData?.()).rejects.toBeInstanceOf(ValidationError);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      "file:///etc/passwd",
+      "data:text/plain,hi",
+      "ftp://x/y",
+      "javascript:alert(1)",
+      // A persisted URL is whatever the host stored; these would make the
+      // adapter fetch an internal address on its behalf.
+      "http://169.254.169.254/latest/meta-data/",
+      "https://localhost/admin",
+      "https://example.com/a.jpg",
+    ])("refuses to download %s without fetching", async (url) => {
+      const fetchImpl = vi.fn();
+      const { adapter } = build(fetchImpl);
+      const restored = adapter.rehydrateAttachment({ type: "file", url });
+      await expect(restored.fetchData?.()).rejects.toBeInstanceOf(ValidationError);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
 
     it("leaves an attachment without a URL alone", () => {
       const { adapter } = build();
@@ -986,32 +1045,53 @@ describe("ZaloOaAdapter", () => {
     });
 
     it("refuses an attachment whose declared size exceeds the cap, before reading it", async () => {
-      const arrayBuffer = vi.fn();
+      const cancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({ cancel });
       const fetchImpl = vi.fn(
         async () =>
-          ({
-            ok: true,
-            status: 200,
-            headers: new Headers({ "content-length": String(50 * 1024 * 1024 + 1) }),
-            arrayBuffer,
-          }) as unknown as Response,
+          new Response(body, {
+            headers: { "content-length": String(50 * 1024 * 1024 + 1) },
+          }),
       );
       const { adapter } = build(fetchImpl);
-      const restored = adapter.rehydrateAttachment({ type: "video", url: "https://x/big" });
+      const restored = adapter.rehydrateAttachment({
+        type: "video",
+        url: "https://f6.photo.talk.zdn.vn/big",
+      });
       await expect(restored.fetchData?.()).rejects.toThrow(/maxDownloadBytes/);
-      expect(arrayBuffer).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
     });
 
+    it.each([Number.POSITIVE_INFINITY, 10.5, -1, Number.NaN])(
+      "falls back to the default cap when maxDownloadBytes is %s",
+      async (maxDownloadBytes) => {
+        // Infinity would otherwise switch the cap off altogether.
+        const fetchImpl = vi.fn(
+          async () =>
+            new Response(new ReadableStream<Uint8Array>(), {
+              headers: { "content-length": String(50 * 1024 * 1024 + 1) },
+            }),
+        );
+        const adapter = new ZaloOaAdapter({
+          appId: APP_ID,
+          appSecret: "s",
+          oaSecretKey: OA_SECRET,
+          oaId: OA_ID,
+          accessToken: "a",
+          refreshToken: "r",
+          maxDownloadBytes,
+          fetchImpl: fetchImpl as never,
+        });
+        const restored = adapter.rehydrateAttachment({
+          type: "file",
+          url: "https://f6.photo.talk.zdn.vn/f",
+        });
+        await expect(restored.fetchData?.()).rejects.toThrow(/maxDownloadBytes/);
+      },
+    );
+
     it("refuses an undeclared body that turns out too large", async () => {
-      const fetchImpl = vi.fn(
-        async () =>
-          ({
-            ok: true,
-            status: 200,
-            headers: new Headers(),
-            arrayBuffer: async () => new Uint8Array(11).buffer,
-          }) as unknown as Response,
-      );
+      const fetchImpl = vi.fn(async () => new Response(new Uint8Array(11)));
       const adapter = new ZaloOaAdapter({
         appId: APP_ID,
         appSecret: "s",
@@ -1022,14 +1102,21 @@ describe("ZaloOaAdapter", () => {
         maxDownloadBytes: 10,
         fetchImpl: fetchImpl as never,
       });
-      const restored = adapter.rehydrateAttachment({ type: "file", url: "https://x/f" });
-      await expect(restored.fetchData?.()).rejects.toBeInstanceOf(ValidationError);
+      const restored = adapter.rehydrateAttachment({
+        type: "file",
+        url: "https://f6.photo.talk.zdn.vn/f",
+      });
+      await expect(restored.fetchData?.()).rejects.toThrow(/maxDownloadBytes/);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
     });
 
     it("reports a failed download as a NetworkError", async () => {
-      const fetchImpl = vi.fn(async () => ({ ok: false, status: 404 }) as unknown as Response);
+      const fetchImpl = vi.fn(async () => new Response(null, { status: 404 }));
       const { adapter } = build(fetchImpl);
-      const restored = adapter.rehydrateAttachment({ type: "image", url: "https://x/gone" });
+      const restored = adapter.rehydrateAttachment({
+        type: "image",
+        url: "https://f6.photo.talk.zdn.vn/gone",
+      });
       await expect(restored.fetchData?.()).rejects.toThrow(/HTTP 404/);
     });
   });
@@ -2320,6 +2407,67 @@ describe("ZaloOaAdapter", () => {
       await expect(adapter.sendTemplateByPhone("84987654321", "t", {})).rejects.toBeInstanceOf(
         NetworkError,
       );
+    });
+  });
+
+  describe("token provider", () => {
+    it("takes tokens from the host's provider and never rotates on its own", async () => {
+      const tokenProvider = {
+        getAccessToken: vi.fn(async () => "durable-token"),
+        refreshAccessToken: vi.fn(async () => "durable-rotated"),
+      };
+      const onTokenRefresh = vi.fn();
+      const fetchImpl = vi.fn(async () => ok({ message_id: "m", user_id: USER_ID }));
+      const adapter = new ZaloOaAdapter({
+        appId: APP_ID,
+        appSecret: "app_secret",
+        oaSecretKey: OA_SECRET,
+        oaId: OA_ID,
+        // Expired by default; a local manager would refresh before sending.
+        accessToken: "expired-local",
+        refreshToken: "must-not-spend",
+        tokenProvider,
+        onTokenRefresh,
+        fetchImpl: fetchImpl as never,
+      });
+
+      await adapter.postMessage(THREAD_ID, "hello");
+
+      // One call, the send itself: no trip to Zalo's token endpoint.
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toContain("/v3.0/oa/message/cs");
+      expect((init.headers as Record<string, string>).access_token).toBe("durable-token");
+      expect(tokenProvider.refreshAccessToken).not.toHaveBeenCalled();
+      expect(onTokenRefresh).not.toHaveBeenCalled();
+    });
+
+    it("asks the provider for a fresh token when Zalo rejects the current one", async () => {
+      const tokenProvider = {
+        getAccessToken: vi.fn(async () => "stale"),
+        refreshAccessToken: vi.fn(async () => "fresh"),
+      };
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: 200,
+          json: async () => ({ error: -216, message: "Access token is invalid" }),
+        })
+        .mockResolvedValueOnce(ok({ message_id: "m", user_id: USER_ID }));
+      const adapter = new ZaloOaAdapter({
+        appId: APP_ID,
+        appSecret: "app_secret",
+        oaSecretKey: OA_SECRET,
+        oaId: OA_ID,
+        tokenProvider,
+        fetchImpl: fetchImpl as never,
+      });
+
+      await adapter.postMessage(THREAD_ID, "hello");
+
+      expect(tokenProvider.refreshAccessToken).toHaveBeenCalledTimes(1);
+      const [, init] = fetchImpl.mock.calls[1] as unknown as [string, RequestInit];
+      expect((init.headers as Record<string, string>).access_token).toBe("fresh");
     });
   });
 

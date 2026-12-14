@@ -60,22 +60,40 @@ If the app has **app secret proof** checking enabled in its settings, set `appSe
 | `appSecret` | `ZALO_OA_APP_SECRET` | The app's secret key. Used only to refresh tokens. |
 | `oaSecretKey` | `ZALO_OA_SECRET_KEY` | The OA secret key from the webhook settings. Zalo signs webhooks with this, not with the app secret. |
 | `oaId` | `ZALO_OA_ID` | The Official Account ID. |
-| `accessToken` | `ZALO_OA_ACCESS_TOKEN` | Current OA access token. |
-| `refreshToken` | `ZALO_OA_REFRESH_TOKEN` | Current refresh token. |
+| `accessToken` | `ZALO_OA_ACCESS_TOKEN` | Current OA access token. Not needed with `tokenProvider`. |
+| `refreshToken` | `ZALO_OA_REFRESH_TOKEN` | Current refresh token. Not needed with `tokenProvider`. |
+| `tokenProvider` | | Supply access tokens yourself instead of letting the adapter refresh. See [Tokens](#tokens). |
 | `accessTokenExpiresAt` | | Epoch ms. If omitted, the adapter refreshes once on first use. |
 | `refreshTokenExpiresAt` | | Epoch ms. |
-| `onTokenRefresh` | | Called with the new tokens after every refresh. **Persist them.** |
+| `onTokenRefresh` | | Called with the new tokens after every refresh. **Persist them.** Throwing blocks API calls until it succeeds. |
 | `onReadReceipt` | | Called when a user reads messages the OA sent. See [Read receipts](#read-receipts). |
 | `signatureToleranceSeconds` | | Maximum webhook age. Default `7200`. |
 | `appSecretProof` | | Send an `appsecret_proof` header on every API call. Turn on if the app has that check enabled on developers.zalo.me, where calls without it fail with error `-242`. Default off. |
 | `userName` | | Bot display name. Default `"zalo-oa-bot"`. |
 | `maxDownloadBytes` | | Largest attachment `fetchData()` will buffer. Default 50 MiB. Zalo users can send files of up to 1 GB. |
+| `allowedDownloadHosts` | | Domains `fetchData()` may download from, subdomains included. Default `zalo.me`, `zaloapp.com`, `zadn.vn`, `zdn.vn`. See [Downloading attachments](#downloading-attachments). |
 | `apiBaseUrl`, `oauthBaseUrl`, `businessApiBaseUrl` | | Override the API hosts, for a proxy. |
 | `maxRateLimitRetries`, `rateLimitRetryDelayMs` | | Throttling backoff. Defaults `2` and `1000`. |
 
 ### Tokens
 
-Access tokens last 25 hours and refresh tokens three months. A refresh token works **once**: every refresh invalidates it and the old access token, and returns a new pair. The adapter refreshes automatically, shares one refresh between concurrent requests, and hands the new pair to `onTokenRefresh`. A host that does not persist them loses the connection on its next restart. A failure inside `onTokenRefresh` is logged at error level and does not fail the request, since the rotation has already happened at Zalo.
+Access tokens last 25 hours and refresh tokens three months. A refresh token works **once**: every refresh invalidates it and the old access token, and returns a new pair. The adapter refreshes automatically, shares one refresh between concurrent requests, and hands the new pair to `onTokenRefresh`. A host that does not persist them loses the connection on its next restart.
+
+If `onTokenRefresh` throws, the adapter stops handing out tokens. Every API call fails with a `NetworkError` and first retries the save, without asking Zalo for another rotation, until `onTokenRefresh` returns normally. The old refresh token is already spent at that point, so carrying on with the new pair held only in memory would work until the next restart and then lose the connection for good.
+
+**Several processes, one OA.** Two processes that each refresh on their own invalidate each other's tokens. Rotate in one place and pass a `tokenProvider` instead:
+
+```ts
+createZaloOaAdapter({
+  tokenProvider: {
+    getAccessToken: () => tokenStore.current(),
+    // Called once when Zalo rejects the token above.
+    refreshAccessToken: () => tokenStore.rotate(),
+  },
+});
+```
+
+With a provider the adapter never calls Zalo's token endpoint, and `accessToken`, `refreshToken`, the expiry options and `onTokenRefresh` are ignored.
 
 ## Webhooks
 
@@ -85,6 +103,7 @@ Every webhook is verified before anything acts on it. The `X-ZEvent-Signature` h
 | --- | --- |
 | A GET, or a POST with an empty body | `200`, nothing dispatched. This is what Zalo's console sends to check the URL when it is saved. |
 | Bad or missing signature | `401` |
+| Signed, but the body names a different `app_id` than the one configured | `401` |
 | Body is not JSON | `400` |
 | Genuine but older than `signatureToleranceSeconds` | `200`, dropped with a warning |
 | Anything else | `200` |
@@ -257,6 +276,21 @@ Zalo offers a fixed set of reactions:
 `addReaction` accepts an emoji value, its name, its Unicode form, or the Zalo code. `--b` has no documented meaning, so it is sent and received only by its code. Any other emoji is refused with the list above.
 
 Zalo's withdrawal names no emoji. `removeReaction` therefore removes whatever reaction the OA placed on the message, not only the one you pass. When a user withdraws a reaction, the event arrives with `added: false` and `rawEmoji: "/-remove"`, so you learn that they withdrew one, not which.
+
+## Downloading attachments
+
+`fetchData()` on an inbound attachment downloads it from Zalo's CDN. The URL comes from a webhook, or from whatever your host stored and passed back through `rehydrateAttachment()`, so the adapter does not fetch it blindly:
+
+- Only Zalo's media domains and their subdomains are fetched: `zalo.me`, `zaloapp.com`, `zadn.vn` and `zdn.vn`. Anything else is refused with a `ValidationError` before a request is made, which keeps a stored URL from pointing the adapter at an internal address.
+- Links are fetched over HTTPS. Zalo's payloads sometimes carry `http://` links, and those are upgraded.
+- URLs with credentials or an explicit port are refused, and redirects are not followed.
+- The body is read as a stream and abandoned once it passes `maxDownloadBytes`.
+
+If Zalo serves media from a host this list does not cover, set `allowedDownloadHosts`. It replaces the default list, so include the defaults you still want.
+
+## Channels
+
+Zalo conversations have no threads inside them, so each one-to-one chat, group and anonymous conversation is its own Chat SDK channel: `channelIdFromThreadId()` returns the thread ID. Anything the SDK keeps per channel is therefore per conversation, not shared across every user of the OA. `fetchChannelInfo()` describes the OA and accepts either a conversation's channel ID or the account-level `zalo-oa:<oaId>`.
 
 ## Features
 

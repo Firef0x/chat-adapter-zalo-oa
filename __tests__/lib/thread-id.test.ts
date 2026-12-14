@@ -76,18 +76,44 @@ describe("thread IDs", () => {
     );
   });
 
-  it("derives the OA's channel from a thread", () => {
-    expect(channelIdFromThreadId("zalo-oa:42:user:7")).toBe("zalo-oa:42");
+  it.each([
+    "zalo-oa:42:user:7",
+    "zalo-oa:42:group:f414c8f76fa586fbdfb4",
+    "zalo-oa:42:anonymous:1ffedc:fa8f3f",
+  ])("makes the conversation %s its own channel", (threadId) => {
+    // Naming the OA instead would put every conversation it holds in one
+    // channel, sharing per-channel state between unrelated users.
+    expect(channelIdFromThreadId(threadId)).toBe(threadId);
+  });
+
+  it("refuses to turn a malformed thread ID into a channel", () => {
+    expect(() => channelIdFromThreadId("zalo-oa:42:channel:7")).toThrow(ValidationError);
+  });
+
+  it.each([
+    ["a user conversation", "zalo-oa:42:user:7"],
+    ["a group conversation", "zalo-oa:42:group:abc"],
+    ["an anonymous conversation", "zalo-oa:42:anonymous:1:2"],
+    ["the account-level form", "zalo-oa:42"],
+  ])("reads the OA out of the channel ID of %s", (_label, channelId) => {
+    expect(decodeChannelId(channelId)).toBe("42");
   });
 
   it("round-trips a channel ID", () => {
     expect(decodeChannelId(encodeChannelId("42"))).toBe("42");
   });
 
-  it.each(["zalo-oa", "zalo-oa:", "zalo-oa:1:2", "tiktok:1", "zalo-oa:a b"])(
-    "rejects the malformed channel ID %s",
-    (channelId) => {
-      expect(() => decodeChannelId(channelId)).toThrow(ValidationError);
-    },
-  );
+  it.each([
+    "zalo-oa",
+    "zalo-oa:",
+    "zalo-oa:1:2",
+    "tiktok:1",
+    "zalo-oa:a b",
+    "zalo-oa:1:channel:2",
+    "zalo-oa:1:user:",
+    "zalo-oa:1:user:2:3",
+    "tiktok:1:user:2",
+  ])("rejects the malformed channel ID %s", (channelId) => {
+    expect(() => decodeChannelId(channelId)).toThrow(ValidationError);
+  });
 });

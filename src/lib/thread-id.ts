@@ -74,23 +74,47 @@ export function decodeThreadId(threadId: string): ZaloOaThreadId {
 /**
  * Derive the channel ID from a thread ID.
  *
- * The Official Account is the channel: every conversation it holds belongs to
- * it.
+ * A Zalo conversation has no threads inside it, so each one-to-one chat,
+ * group or anonymous conversation is its own Chat SDK channel, named by its
+ * thread ID. Naming the OA instead would put every conversation it holds in
+ * one channel, and anything the SDK keeps per channel — subscriptions,
+ * state, posts — would be shared between unrelated users. The official
+ * WhatsApp and Telegram adapters draw the line in the same place.
+ *
+ * The thread ID is decoded and re-encoded, so a malformed one is refused
+ * rather than passed through as a channel.
  */
 export function channelIdFromThreadId(threadId: string): string {
-  return encodeChannelId(decodeThreadId(threadId).oaId);
+  return encodeThreadId(decodeThreadId(threadId));
 }
 
-/** Encode an Official Account as a channel ID: `zalo-oa:<oaId>`. */
+/**
+ * Encode an Official Account as an account-level ID: `zalo-oa:<oaId>`.
+ *
+ * Not what {@link channelIdFromThreadId} returns. It names the OA itself, for
+ * `fetchChannelInfo`, which reports the OA's profile.
+ */
 export function encodeChannelId(oaId: string): string {
   assertSegment(oaId, "oaId");
   return `${ADAPTER_NAME}:${oaId}`;
 }
 
-/** Decode a channel ID produced by {@link encodeChannelId}. */
+/**
+ * The Official Account a channel ID belongs to.
+ *
+ * Accepts both forms: a conversation's channel ID, which is its thread ID,
+ * and the account-level `zalo-oa:<oaId>`.
+ */
 export function decodeChannelId(channelId: string): string {
   const parts = channelId.split(":");
   const oaId = parts[1];
+  if (parts.length > 2 && parts[0] === ADAPTER_NAME) {
+    try {
+      return decodeThreadId(channelId).oaId;
+    } catch {
+      throw new ValidationError(ADAPTER_NAME, `Invalid Zalo OA channel ID: ${channelId}`);
+    }
+  }
   if (parts.length !== 2 || parts[0] !== ADAPTER_NAME || !oaId || !SEGMENT.test(oaId)) {
     throw new ValidationError(ADAPTER_NAME, `Invalid Zalo OA channel ID: ${channelId}`);
   }

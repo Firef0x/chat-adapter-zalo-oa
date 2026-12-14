@@ -247,6 +247,23 @@ describe("cardToPlainText — elements the review found untested", () => {
     expect(text).toContain("[chart]");
   });
 
+  it.each([
+    // An input field Zalo cannot draw, known to newer Chat SDK versions.
+    ["a text input", { type: "text_input", id: "feedback", label: "Your feedback" }],
+    // A child type from a Chat SDK newer than this package knows about.
+    ["a type added later", { type: "something_new", label: "x" }],
+  ])("renders %s as nothing, without breaking the rest of the card", (_label, child) => {
+    const text = cardToPlainText(
+      card({
+        children: [{ type: "text", content: "before" }, child, { type: "divider" }],
+      } as never),
+    );
+    // The neighbours stay adjacent: nothing was put between them.
+    expect(text).toContain("before\n---");
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("feedback");
+  });
+
   it("omits a disabled button rather than offering an untakeable choice", () => {
     const text = cardToPlainText(
       card({
