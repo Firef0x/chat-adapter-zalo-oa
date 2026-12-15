@@ -292,6 +292,8 @@ If Zalo serves media from a host this list does not cover, set `allowedDownloadH
 
 Zalo conversations have no threads inside them, so each one-to-one chat, group and anonymous conversation is its own Chat SDK channel: `channelIdFromThreadId()` returns the thread ID. Anything the SDK keeps per channel is therefore per conversation, not shared across every user of the OA. `fetchChannelInfo()` describes the OA and accepts either a conversation's channel ID or the account-level `zalo-oa:<oaId>`.
 
+> **If you stored data under the earlier channel ID.** Before this change the channel was the Official Account, `zalo-oa:<oaId>`, shared by every user and group of the OA. A host that keyed conversations, state or AI context on it has records that may mix several users' messages. Such a record cannot be attributed to one user from its ID alone, so do not send automated replies from it or use it as context: start per-conversation records from the new channel ID, and split the old ones using the thread ID stored with each message.
+
 ## Features
 
 | Feature | Support |
